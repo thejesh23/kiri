@@ -39,6 +39,9 @@ pub fn load_platforms(store: &Store, archive: impl Read, platforms: &[Platform])
     let mut tar = tar::Archive::new(archive);
     // Archive path → blob digest and size, for every regular file.
     let mut files: HashMap<String, (String, u64)> = HashMap::new();
+    // Archive path → the path it links to. `docker save` before Docker 25
+    // writes a layer it has already written as a link to the first copy.
+    let mut links: Vec<(String, String)> = Vec::new();
     let mut manifest: Option<Vec<u8>> = None;
     let mut index: Option<Vec<u8>> = None;
     let mut oci_layout: Option<Vec<u8>> = None;
@@ -49,6 +52,13 @@ pub fn load_platforms(store: &Store, archive: impl Read, platforms: &[Platform])
     let read = (|| -> io::Result<Vec<Image>> {
         for entry in tar.entries()? {
             let mut entry = entry?;
+            if entry.header().entry_type().is_symlink() {
+                let path = entry.path()?.to_string_lossy().trim_start_matches("./").to_owned();
+                if let Some(target) = entry.link_name()?.and_then(|t| link_target(&path, &t.to_string_lossy())) {
+                    links.push((path, target));
+                }
+                continue;
+            }
             if !entry.header().entry_type().is_file() {
                 continue;
             }
@@ -101,6 +111,12 @@ pub fn load_platforms(store: &Store, archive: impl Read, platforms: &[Platform])
             }
             files.insert(path, (digest, size));
         }
+        // A link only names a file of this archive, never one on disk.
+        for (path, target) in links.drain(..) {
+            if let Some(file) = files.get(&target).cloned() {
+                files.entry(path).or_insert(file);
+            }
+        }
         // A docker-archive has manifest.json; an OCI layout has index.json. A
         // hybrid has both, and docker's wins: that keeps existing loads intact.
         if let Some(manifest) = manifest {
@@ -130,6 +146,26 @@ pub fn load_platforms(store: &Store, archive: impl Read, platforms: &[Platform])
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+/// The archive path a link at `path` leads to, resolved by name alone; `None`
+/// for an absolute target or one that climbs out of the archive.
+fn link_target(path: &str, target: &str) -> Option<String> {
+    if target.starts_with('/') {
+        return None;
+    }
+    let mut parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    parts.pop();
+    for part in target.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
 }
 
 fn lookup(files: &HashMap<String, (String, u64)>, path: &str) -> io::Result<(String, u64)> {
@@ -920,6 +956,60 @@ mod tests {
         // Only the config and the layer stay in the store.
         let blobs = std::fs::read_dir(store.blob_path(&images[0].config_digest).unwrap().parent().unwrap()).unwrap().count();
         assert_eq!(blobs, 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `docker save` before Docker 25 writes a layer it has already written
+    /// (the same diff id twice in one image, as legacy builds repeat the
+    /// empty layer) as a link to the first copy: `bbbb/layer.tar` →
+    /// `../aaaa/layer.tar`.
+    #[test]
+    fn loads_legacy_archives_whose_repeated_layer_is_a_link() {
+        let dir = scratch();
+        let store = Store::open(&dir).unwrap();
+        let mut layer = tar::Builder::new(Vec::new());
+        add_file(&mut layer, "etc/hello.txt", b"hello kiri\n");
+        let layer = layer.into_inner().unwrap();
+        let diff_id = crate::store::sha256_digest(&layer);
+        let config = json!({"architecture": "arm64", "os": "linux", "config": {"Cmd": ["/bin/true"]},
+            "rootfs": {"type": "layers", "diff_ids": [&diff_id, &diff_id]}});
+        let config = serde_json::to_vec(&config).unwrap();
+        let manifest = json!([{"Config": "91df036f.json", "RepoTags": ["legacy:linked"], "Layers": ["aaaa/layer.tar", "bbbb/layer.tar"]}]);
+        let link = |b: &mut tar::Builder<Vec<u8>>, name: &str, target: &str| {
+            let mut h = tar::Header::new_ustar();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            h.set_mode(0o777);
+            b.append_link(&mut h, name, target).unwrap();
+        };
+
+        let mut b = tar::Builder::new(Vec::new());
+        add_file(&mut b, "91df036f.json", &config);
+        add_file(&mut b, "aaaa/VERSION", b"1.0");
+        add_file(&mut b, "aaaa/layer.tar", &layer);
+        add_file(&mut b, "bbbb/VERSION", b"1.0");
+        link(&mut b, "bbbb/layer.tar", "../aaaa/layer.tar");
+        add_file(&mut b, "manifest.json", &serde_json::to_vec(&manifest).unwrap());
+        let bytes = b.into_inner().unwrap();
+
+        let images = load(&store, bytes.as_slice()).unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].name, "legacy:linked");
+        assert_eq!(images[0].layers.len(), 2);
+        assert_eq!(images[0].layers[0].digest, images[0].layers[1].digest);
+
+        // A link out of the archive, or to an absolute path, names nothing.
+        for target in ["cccc/layer.tar", "dddd.tar"] {
+            let manifest = json!([{"Config": "91df036f.json", "RepoTags": ["legacy:outside"], "Layers": ["aaaa/layer.tar", target]}]);
+            let mut b = tar::Builder::new(Vec::new());
+            add_file(&mut b, "91df036f.json", &config);
+            add_file(&mut b, "aaaa/layer.tar", &layer);
+            link(&mut b, "cccc/layer.tar", "../../aaaa/layer.tar");
+            link(&mut b, "dddd.tar", "/aaaa/layer.tar");
+            add_file(&mut b, "manifest.json", &serde_json::to_vec(&manifest).unwrap());
+            let e = load(&store, b.into_inner().unwrap().as_slice()).unwrap_err();
+            assert!(e.to_string().contains(&format!("archive is missing {target}")), "{e}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
